@@ -699,148 +699,80 @@ flowchart TD
 
 ```javascript
 function runReconciliation(options) {  // the deployed entry point's name (17.1)
-  // One warning buffer for the whole run, created before ANY result is
-  // built -- the lock-contention skip below included, since every
-  // result builder installs this same array by reference as
-  // diagnostics.warnings (interfaces; 4.11 declares the field
-  // non-optional). recordRunWarning appends to it; the comparator
-  // installs it into diff.diagnostics.
+  // One warning buffer for the whole run, created before any result is
+  // built (technical design §4.11, interfaces).
   beginRunWarnings();
-  // The run's opaque correlation ID (REQ-OBS-004, technical design
-  // §17.2): created before ANY result is built, like the buffer above,
-  // so every builder copies it into result.correlationId and the stored
-  // record keeps it; it travels through every DrivetimeContext to the
-  // routing client, which sends it as X-Request-ID (§21.1) -- the one
-  // link from a user's last-run record to the broker's logs (route-data-minimization ADR).
-  // The same call captures the run's wall-clock start instant, held
-  // run-scoped beside the ID: every builder copies it into
-  // result.startedAt (§17.2) -- runStart and `now` below are locals no
-  // builder sees, and options.now is absent on manual and continuation
-  // runs.
+  // The run's correlation ID and wall-clock start instant, created before
+  // any result is built (REQ-OBS-004, technical design §17.2).
   const correlationId = beginRunCorrelation();
 
   const lock = LockService.getUserLock();
 
   if (!lock.tryLock(5000)) {
-    // Complete ReconciliationResult shape, not a bare status object --
-    // REQ-RECON-012 requires the structured fields on every run, and
-    // callers must not special-case one state (technical design §17.2).
-    // result.reason is options.reason, like every builder's (§17.2).
+    // Complete ReconciliationResult shape, not a bare status object
+    // (REQ-RECON-012, technical design §17.2).
     return buildStatusOnlyResult("skipped", options);
   }
 
-  // Wall clock for the execution budget (§23.1 of the technical design).
-  // Distinct from the injected domain clock `now`: tests can freeze
-  // domain time, but elapsed runtime is real either way.
+  // Wall clock for the execution budget (technical design §23.1), distinct
+  // from the injected domain clock `now`.
   const runStart = Date.now();
 
-  // Hoisted above the try so the finally can record diagnostic broker
-  // spend even when the run throws -- otherwise a diagnostic that fails
-  // AFTER its broker calls bypasses the hourly counter, and reopening the
-  // card becomes exactly the unbounded spend §20.3's ceiling exists to
-  // prevent.
+  // Hoisted above the try: the finally refunds the diagnostic allowance
+  // (technical design §20.3).
   const isDiagnostic = options.reason === "event-diagnostic";
   let routeBudget = null;
   let initialBudget = 0;
   let now = null;
-  // True when a cursor-OFFERED listing walked off the end -- resumed
-  // mid-chain, or a rejected-token fallback that covered the whole
-  // pinned span -- AND the chain's final slice was advanced past: the
-  // post-apply block resets it to false when the drain gate HOLDS that
-  // honored final slice or its application was skipped for time, so
-  // the cursor stays pending and cause 4 schedules the re-read
-  // (§7.2.1, §19.6, §23.4).
+  // True when this run finished the scan chain it resumed; the post-apply
+  // block may reset it (technical design §7.2.1, §23.4).
   let chainFinished = false;
-  // The cursor write DECIDED at listing time but PERSISTED post-apply
-  // (§7.2.1): { action: "clear" | "finishChain" | "save" |
-  // "saveIfNone", cursor?, offered? } -- offered is the honored cursor
-  // a drain-gate hold re-saves with its count bumped; "finishChain" is
-  // the advance past a chain's final slice, gated like a save.
+  // The cursor write decided at listing time but persisted post-apply
+  // (technical design §7.2.1).
   let pendingCursorWrite = null;
 
   try {
-    // §17.1: eventIdFilter and reason "event-diagnostic" are one package,
-    // enforced in BOTH directions, plus dryRun. A scoped run without the
-    // reason would draw the ordinary 60-attempt budget on every card open
-    // with none of the spend recorded, bypassing the §20.3 hourly
-    // ceiling; the reason without the scope (or without dryRun) would
-    // point a full -- even write-mode -- reconcile at the shared
-    // 20-attempt hourly allowance and drain it for every genuine card
-    // open that hour. And a scoped run carries deletion authority over a
-    // comparison that deliberately cannot see everything else, so it is
-    // dry-run only. One canonical invocation, enforced rather than
-    // assumed.
-    //
+    // eventIdFilter, reason "event-diagnostic", and dryRun are one package,
+    // enforced in both directions (technical design §17.1).
     // Checked FIRST -- a pure contract check on the options, ahead of any
-    // settings read or gate. The disabled gate below consumes
-    // eventIdFilter to synthesize its diagnostics payload; checking the
-    // contract after it would let an invalid scoped invocation against a
-    // disabled install return a plausible-looking result, and the
-    // caller's bug would surface only after the user re-enables.
+    // settings read or gate.
     if (Boolean(options.eventIdFilter) !== isDiagnostic ||
         (options.eventIdFilter && !options.dryRun)) {
       const rejection = buildFailureResult(
         new Error(
           "eventIdFilter, reason 'event-diagnostic', and dryRun go together"),
         options);
-      // Persisted like every other locked non-dry exit (technical
-      // design §20.2): the caller's bug should be visible in the
-      // last-run record, not hidden behind the previous outcome.
+      // Persisted like every other locked non-dry exit (technical design
+      // §20.2).
       if (!options.dryRun) {
         saveRunStatusGuarded(rejection);
       }
       return rejection;
     }
 
-    // Validation failure is an explicit failed result, not a throw: it
-    // must reach the stored record with INVALID_SETTINGS, and the failure
-    // carries the validation errors in result.validationErrors so the
-    // diagnostic card can show the user what is wrong (technical design
-    // §5.3, §17.2) instead of a bare error. The validation result is the
-    // THIRD argument: the builder never guesses from the first one.
-    //
-    // Two tiers (technical design §5.3): structural validity (types,
-    // ranges, regex compile and safety) gates EVERY run; write-readiness (a configured
-    // default origin) gates writes only. A dry-run diagnostic proceeds
-    // without a default origin and reports MISSING_DEFAULT_ORIGIN per
-    // event (§10.4) -- blocking it here would hide exactly the
-    // diagnostics that tell the user what to configure.
+    // Settings gates (technical design §5.3, §17.2): structural validity
+    // gates EVERY run, as an explicit failed result; write-readiness gates
+    // writes only.
     const { settings, validation } = loadSettings();
     if (!validation.structurallyValid) {
       const failure = buildFailureResult(null, options, validation);
-      // Guarded like every other persistence site: a transient
-      // Properties throw here would enter the boundary and REPLACE the
-      // INVALID_SETTINGS result -- and its full validation list, the
-      // card's reset guidance -- with a generic persistence failure.
-      // The stored record goes stale; the returned result stays true.
       if (!options.dryRun) {
         saveRunStatusGuarded(failure);
       }
       return failure;
     }
 
-    // Disabled is checked BEFORE write-readiness. The remove-all tombstone
-    // is the 5.2 defaults with enabled: false -- self-contained and
-    // schema-complete, with empty origins -- and a disabled install must
+    // Disabled is checked BEFORE write-readiness: a disabled install must
     // report "disabled", not manufacture a MISSING_DEFAULT_ORIGIN failure
-    // record moments after cleanup cleared the last one.
-    //
-    // A scoped diagnostic still owes the card a payload: this gate sits
-    // BEFORE the targeted read, buildEventCard renders
-    // result.eventDiagnostics, and REQ-UI-012 promises every opened event
-    // an eligibility answer -- a bare status here would render a blank
-    // card for exactly the state the user most needs explained.
-    // DISABLED_GLOBALLY is already in the 4.5 reason registry.
+    // record. A scoped diagnostic still gets a DISABLED_GLOBALLY payload
+    // (REQ-UI-012, technical design §4.5).
     if (!settings.enabled) {
       const disabled = buildStatusOnlyResult("disabled", options);
       if (options.eventIdFilter) {
         disabled.eventDiagnostics = buildUnresolvedEventDiagnostics(
           options.eventIdFilter, "DISABLED_GLOBALLY");
       }
-      // Persisted like every other non-dry exit (technical design
-      // §20.2): a leftover trigger or direct invocation after disable
-      // must update the last-run record, or the home card keeps showing
-      // the previous outcome as the most recent invocation.
+      // Persisted like every other non-dry exit (technical design §20.2).
       if (!options.dryRun) {
         saveRunStatusGuarded(disabled);
       }
@@ -849,29 +781,18 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
 
     if (!options.dryRun && !validation.writeReady) {
       const failure = buildFailureResult(null, options, validation);
-      // Same guard as the structural branch above: the returned
-      // validation result must survive a persistence outage.
       saveRunStatusGuarded(failure);
       return failure;
     }
 
-    // Counted HERE, under the lock -- not in the trigger handler. A
-    // handler-side increment races the reset a concurrent successful run
-    // performs, losing one or the other; behind the lock the two cannot
-    // interleave, and a skipped run never reaches this line so no refund
-    // path exists. Before any substantive work, so a crashed continuation
-    // still counted itself (technical design §19.6).
+    // The continuation is counted here, under the lock, before any
+    // substantive work (technical design §19.6).
     if (options.reason === "continuation" && !options.dryRun) {
       incrementContinuationCount();
     }
 
-    // The DAILY run is the episode boundary: it resets the allowance
-    // unconditionally, under the lock, before substantive work
-    // (technical design §19.6). Without this, a calendar too large for
-    // any single scan -- where no run is ever `success` -- would hit the
-    // cap once and disable continuations permanently; resetting on mere
-    // chain completion instead would let a persistently-partial cause
-    // chain fresh scans forever. Guarded like the other counter writes.
+    // The daily run resets the continuation allowance, under the lock
+    // (technical design §19.6).
     if (options.reason === "daily-trigger" && !options.dryRun) {
       try {
         resetContinuationCount();
@@ -880,44 +801,22 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       }
     }
 
-    // One clock for the whole run. Triggers pass no `now`, so default it
-    // here; every later consumer (window, cache-age checks, provider
-    // context) reuses this value rather than reading the clock again.
+    // One clock for the whole run; every later consumer reuses this value.
     now = options.now || new Date();
 
-    // Two ranges: plan* selects sources, observe* selects generated
-    // events to read. The second is strictly wider (§21.2).
+    // Two ranges: plan* selects sources, observe* selects generated events
+    // to read (technical design §7.2).
     const window = calculateWindow(settings.windowDays, now);
 
-    // Companions left beyond a shrunken horizon are invisible to the
-    // window read, so they need their own ownership-filtered pass
-    // (§21.2, technical design §7.6). Runs FIRST among the bulk reads
-    // (§23.1 order): this read has no cursor -- it progresses only
-    // because its applied deletions shrink the next listing -- while
-    // the window listing below deliberately consumes the whole read
-    // region on oversized calendars and RESUMES by cursor, losing
-    // nothing by running second. Ordered the other way, this
-    // unresumable read would start with the shared guard already true
-    // on every such run, list nothing, and freeze the high-water mark
-    // forever. (A large shrink backlog transiently starving the window
-    // scan is the accepted, self-draining converse -- REQ-TRIGGER-002.)
-    // Its results merge into the diff after the comparator.
-    // Skipped entirely on a filtered diagnostic: the scan of the vacated
-    // range costs real Calendar quota on the hot card-open path, a dry
-    // run can never lower the mark, and the card does not render cleanup
-    // results (technical design §17.1).
+    // Stranded companions beyond a shrunken horizon: first of the bulk
+    // reads, skipped on a diagnostic (technical design §7.6, §23.1, §17.1).
     const cleanup = options.eventIdFilter
       ? { shrunk: false, events: [], scanComplete: true }
       : findStrandedCompanions(window, settings, options.dryRun,
           () => elapsedExceedsReadBudget(runStart));
 
     // Diagnostics read narrowly: the opened event by id plus its managed
-    // companions by parent metadata, never the full window scan. An event
-    // beyond the observation range is invisible to the bounded listing --
-    // the card could not even say OUTSIDE_WINDOW, only silence -- and a
-    // full window read on every card open is exactly the hot path the
-    // hourly budget protects (technical design §17.1). The targeted reads
-    // are complete for the one parent this run compares.
+    // companions, never the window scan (technical design §17.1).
     let allEvents;
     let scanComplete;
     let diagnosticRedirected = false;
@@ -928,18 +827,8 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       let targetId = options.eventIdFilter;
       let target = getEventById("primary", targetId);
 
-      // Opening a COMPANION redirects to its parent: a companion has no
-      // desired state of its own, and diagnosing it directly would leave
-      // its parent unevaluated -- the comparator would then classify the
-      // very event the user is inspecting as an orphan and propose
-      // deleting it (technical design §17.1). The parent id is VALIDATED
-      // before it is used: dtp=1 does not guarantee the rest of the
-      // metadata survived, and a blank or missing parent sent into the
-      // point read or the companion listing can throw before the
-      // PARENT_NOT_FOUND fallback below ever runs. An unresolvable
-      // redirect issues no further repository calls; the unresolved-
-      // diagnostics path then reports PARENT_NOT_FOUND for the clicked
-      // event.
+      // An opened companion redirects to its parent; the parent id is
+      // validated before it is used (technical design §17.1).
       if (target && isGeneratedEvent(target)) {
         diagnosticRedirected = true;
         const parentId = target.extendedProperties.private.parent;
@@ -956,38 +845,15 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
         .concat(companions.map(companion => companion.rawEvent));
       scanComplete = true;
     } else {
-      // Deadline-aware, on the READ budget (technical design §23.1):
-      // bulk listings stop at READ_BUDGET_FRACTION of the execution
-      // threshold, reserving headroom to plan and APPLY what was
-      // retrieved -- a read guarded by the full threshold returns with
-      // that check already true, everything it read is marked failed,
-      // and on a resumable scan the cursor advances past a slice
-      // nothing reconciled. (The per-event evidence passes below get
-      // their own later tier, EVIDENCE_BUDGET_FRACTION -- a listing
-      // that exhausts this one must not starve them.) Truncation is a
-      // first-class state downstream (§15.2.4, §15.2.8, §7.6).
-      //
-      // RESUMABLE (technical design §7.2.1): continuation AND daily
-      // runs resume a truncated predecessor's listing from the persisted
-      // cursor, PINNED to the stored observation range -- a page token
-      // is valid only for its own query, and successive slices must tile
-      // one span. The daily run resumes too: a chain longer than one
-      // day's continuation allowance must survive the episode boundary
-      // or the tail of the range is never reached (on ordinary calendars
-      // no cursor is pending at daily time). Calendar-trigger and manual
-      // runs scan fresh, but the pending cursor is the CHAIN's --
-      // ownership rules below. loadWindowScanCursor never throws and
-      // validates the stored shape: absent, malformed, or unreadable
-      // cursors return null and the run scans fresh (AC-RECOVERY-017).
+      // Window listing on the READ budget (technical design §23.1), resumed
+      // from the persisted cursor on continuation and daily runs (§7.2.1).
       let resume = null;
       if (options.reason === "continuation" ||
           options.reason === "daily-trigger") {
         resume = loadWindowScanCursor();        // null when none stored
       }
-      // The pivot splits the read into a forward segment from `now`
-      // and a backward one, each ordered by start time, so pages arrive
-      // upcoming-first (technical design §7.2.1, §23.2). It is pinned
-      // with the range: every slice of one chain splits at one instant.
+      // The range and pivot are pinned: every slice of one chain splits at
+      // one instant (technical design §7.2.1).
       const scanRange = resume || {
         observeStart: window.observeStart,
         observeEnd: window.observeEnd,
@@ -1004,76 +870,27 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
           () => elapsedExceedsReadBudget(runStart),
           resume ? resume.pageToken : null
         ));
-      // Slice semantics key on whether a cursor was OFFERED: any run
-      // that listed the chain's PINNED range -- resumed mid-chain, or
-      // fallen back to that range's first page on a rejected token --
-      // covered a span that may be stale, so it never claims
-      // complete-scan credit for the CURRENT window (`resumed` reports
-      // whether the token was honored; either way the range listed was
-      // the stored one). Walking off the end means this is the CHAIN's
-      // FINAL slice -- the pinned span is fully covered, and the cursor
-      // clears once the drain gate advances past it (post-apply) -- not
-      // that this run observed the current window. A rejected
-      // token's cursor must not survive: leaving it stored would make
-      // every later resume retry it, fall back, and re-read the same
-      // first-page prefix indefinitely. Its CLEAR is eager, just below;
-      // the fallback's own nextPageToken then saves through the
-      // application-gated path when this run applies, restarting the
-      // chain over the same span.
+      // Slice semantics key on whether a cursor was OFFERED: such a run never
+      // claims complete-scan credit (technical design §7.2.1).
       const offeredResume = Boolean(resume);
       chainFinished = offeredResume && scanComplete;
       if (offeredResume) {
         scanComplete = false;
       }
       if (offeredResume && !resumed && !options.dryRun) {
-        // A rejected token must not survive even a failed run: left
-        // stored, every later resume would retry it, fall back, and
-        // re-read the same prefix -- and a pre-apply timeout would skip
-        // a deferred replacement indefinitely. The EAGER CLEAR is the
-        // one cursor write exempt from application-gating because it is
-        // skip-safe: clearing only restarts the chain, while an eager
-        // replace could advance past the fallback's own unprocessed
-        // pages. The post-apply write below then starts a fresh chain
-        // from the fallback's stop point when this run applies
-        // (technical design §7.2.1).
+        // Eager clear of a rejected token's cursor: the one cursor write
+        // exempt from application-gating (technical design §7.2.1).
         try {
           clearWindowScanCursor();
         } catch (persistError) {
           recordRunWarning("BOOKKEEPING_PERSIST_FAILED", persistError);
         }
       }
-      // The cursor DECISION is made here -- Cursor OWNERSHIP (technical
-      // design §7.2.1): the pending cursor belongs to the chain; a
-      // resumed run advances it (truncated) or clears it (its final
-      // slice released by the drain gate); a fresh run starts a chain only when none is stored
-      // (never overwriting a pending one) and a fresh COMPLETE scan
-      // clears any pending cursor. Its PERSISTENCE waits for the
-      // post-apply bookkeeping block below: a SAVE committed at listing
-      // time would survive a normalization, planning, or apply-time
-      // throw -- the catch builds a failed result with no continuation,
-      // and the next resume would skip a slice nothing processed -- so
-      // saves execute only after application ran; a failed or
-      // out-of-time run leaves the prior cursor and the retry re-reads
-      // the slice, wasteful, never wrong. A fresh complete scan's CLEAR
-      // executes even when application is skipped for time: it is
-      // skip-safe (its coverage supersedes the stale chain it clears),
-      // and a retained moot cursor would send the very continuation an
-      // out-of-time run schedules down the stale pinned span instead
-      // of the current window. The chain-finishing clear is the advance
-      // past the FINAL slice and is gated like a save (technical design
-      // §7.2.1).
+      // The cursor decision is made here and persisted in the post-apply
+      // bookkeeping block (cursor ownership, technical design §7.2.1).
       if (offeredResume) {
-        // `offered` is the cursor a HOLD re-saves (holds + 1, §7.2.1's
-        // bounded drain gate) -- only when its token was HONORED: a
-        // rejected token was cleared eagerly above, and re-saving it
-        // would resurrect the dead token.
-        // A walk off the end is the FINAL slice: its clear is the
-        // advance past it, application- and drain-gated like a save.
-        // A token the listing never ATTEMPTED (guard already true at
-        // entry, zero pages, the untouched token returned as its own
-        // nextPageToken) writes nothing: the stored cursor already
-        // holds that token and its holds count, and the drain gate
-        // does not decide on a slice this run never read (§7.2.1).
+        // `offered`: the honored cursor a drain-gate hold re-saves; a token
+        // never attempted writes nothing (technical design §7.2.1).
         const neverAttempted =
           resumed && nextPageToken === resume.pageToken;
         pendingCursorWrite = neverAttempted
@@ -1092,8 +909,8 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       } else if (scanComplete) {
         pendingCursorWrite = { action: "clear" };
       } else if (nextPageToken) {
-        // saveIfNone: the no-pending-cursor check runs at write time --
-        // a fresh truncated run STARTS a chain only when none is stored.
+        // saveIfNone: the no-pending-cursor check runs at write time
+        // (technical design §7.2.1).
         pendingCursorWrite =
           { action: "saveIfNone",
             cursor: { pageToken: nextPageToken,
@@ -1105,201 +922,104 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       }
     }
 
-    // Raw Calendar resources are flattened into the ObservedGeneratedEvent
-    // contract (key, parentEventId, anchor, fingerprint, observedFields,
-    // routeCache -- the anchor feeds the §15.2.9 freeze and displacement
-    // tests) before anything consumes them. The comparator and the cache lookup
-    // both depend on that shape; raw resources would match nothing.
-    //
-    // Cancelled generated tombstones are excluded: showDeleted returns a
-    // manually deleted companion with its dtp metadata intact, and treating
-    // it as an existing companion would suppress the recreate the deletion
-    // calls for -- deleted means absent (technical design §7.3). Source
-    // tombstones still flow through eligibility.
+    // Flatten raw resources into the ObservedGeneratedEvent contract;
+    // cancelled generated tombstones are excluded (technical design §7.3).
     const observedAll = allEvents
       .filter(isGeneratedEvent)
       .filter(event => event.status !== "cancelled")
       .map(normalizeObservedGeneratedEvent)
-      // null = id or ownership marker unrecoverable (§8.1): unsafe to
-      // delete (§15.3) or even address -- excluded with the warning the
-      // normalizer logged, left inert. Defense in depth: the
-      // ownership-filtered listing guarantees the marker, and Calendar
-      // resources always carry an id.
+      // null = id or ownership marker unrecoverable: excluded and left
+      // inert (technical design §8.1).
       .filter(Boolean);
-    // KEYLESS survivors -- valid id and marker, unrecoverable
-    // parentEventId/role (§8.1): unmanageable. Nothing key-based can
-    // match, restore, or preserve them, so they leave the observed set
-    // and, unless the lenient §15.2.9 deletion-side test keeps them
-    // (isPreservedRecord -- possible history), queue for deletion below. Deleting is self-healing: a
-    // genuinely desired block is recreated with clean metadata by its
-    // parent's own planning.
+    // Keyless survivors (technical design §8.1) leave the observed set and
+    // queue for deletion unless the §15.2.9 deletion-side test keeps them.
     const observedGenerated = observedAll.filter(event => event.key);
     const unmanageableCorrupt = observedAll.filter(event =>
       !event.key && !isPreservedRecord(event, now));
     const sourceEvents = allEvents.filter(event => !isGeneratedEvent(event));
 
-    // Index observed companions by parentEventId|role BEFORE planning, so
-    // their route cache entries are reachable from the provider context.
-    // Without this the cache cannot be consulted and every run calls the
-    // broker (route-plan-cache ADR, Technical Design 12.1.1). Every companion of a
-    // key is kept: the per-role choice is companionsFor's, below, which
-    // needs the source's anchors.
+    // Index observed companions by parentEventId|role before planning, so
+    // the route cache reaches the provider (technical design §12.1.1).
     const observedByKey = indexByGeneratedKey(observedGenerated);
 
     const desiredSpecs = [];
 
-    // Outcomes, not just specs. The comparator may delete a companion only
-    // when its parent was PLANNED or INELIGIBLE; a parent whose planning
-    // FAILED keeps its existing events. Dropping ineligible parents with a
-    // bare `continue` would erase that distinction and let a broker outage
-    // look identical to a cancelled appointment (§17.3-17.4 of the
-    // technical design).
+    // Per-parent planning outcomes, not just specs: the comparator's
+    // deletion authority keys on them (technical design §17.3, §17.4).
     const planningOutcomes = new Map();
 
     // Companions of overlong sources, found by targeted lookup because the
     // window read cannot reach them (technical design §15.2.6).
     const strandedOverlong = [];
     // Sources whose overlong lookup already came back clean at their
-    // current version ([parentId, etag] pairs): an ordinary multi-day
-    // all-day event never had companions, so without this memory both
-    // roles read as missing and the lookup would repeat on every run
-    // for its whole stay in range (§15.2.6). [] on a missing, malformed
-    // or unreadable store -- a lost list costs lookups, never misses one.
+    // current version: [parentId, etag] pairs (technical design §15.2.6).
     const overlongClean = loadOverlongLookupClean();
     let overlongCleanChanged = false;
 
     // Per-event payload for the diagnostic card (technical design §17.6).
-    // Eligibility, directives, origin, and route provenance are loop
-    // locals; without an explicit capture they are discarded and the
-    // filtered run's result would carry nothing for the card to render.
     let eventDiagnostics = null;
 
     // Working-location events feed origin resolution. Fetched once per run,
     // over the OBSERVATION range, not the planning range -- an evaluated
-    // source can extend past planEnd (intersection eligibility), and a
-    // working-location event overlapping only that overhang would be
-    // excluded by a planEnd-bounded query, silently degrading its origin
-    // to the default. The observation range covers every evaluated
-    // source's full span by construction (technical design §7.2, §10.3).
-    //
-    // Guarded independently: this read is OPTIONAL data. On accounts
-    // where working locations are unsupported, an unguarded call would
-    // throw into the run-wide catch and fail every synchronization --
-    // technical design §7.5 requires unavailable data to degrade to the
-    // default origin, not fail the run (fetchWorkingLocationsSafely
-    // catches, records WORKING_LOCATION_UNAVAILABLE, returns []).
-    //
-    // Filtered diagnostics fetch inside the loop over the ONE source's
-    // span instead -- an observation-range listing per card open is
-    // exactly the cost the targeted read exists to remove.
+    // source can extend past planEnd (technical design §7.2, §10.3).
+    // Guarded: unavailable data degrades to the default origin (technical
+    // design §7.5). Filtered diagnostics fetch inside the loop (§17.1).
     let workingLocations = [];
     if (settings.workingLocation.enabled && !options.eventIdFilter) {
       workingLocations = fetchWorkingLocationsSafely(
         window.observeStart, window.observeEnd);
     }
 
-    // One shared HTTP-attempt budget for the whole run, decremented by the
-    // routing client for every request on the wire, retries included
-    // (technical design §11.2). Created here because only the engine spans
-    // the run; the planning layer cannot see retries.
-    //
-    // Diagnostics draw from the hourly allowance instead -- reopening the
-    // event card must not grant a fresh 60 attempts per open (technical
-    // design §20.3, DIAGNOSTIC_ROUTE_CALLS_PER_HOUR). The allowance is
-    // RESERVED here, before any broker call, not recorded after: a
-    // post-call write failure would leave the stored count stale while
-    // the calls already happened, and the next card open would be
-    // granted the same allowance again -- reservation inverts that, so
-    // a later refund failure under-grants instead of over-spending.
-    // reserveDiagnosticAllowance fails CLOSED (any Properties error
-    // grants 0).
+    // One shared HTTP-attempt budget for the run; a diagnostic run reserves
+    // its hourly allowance instead (technical design §11.2, §20.3).
     initialBudget = isDiagnostic
       ? reserveDiagnosticAllowance(now)
       : MAX_ROUTE_CALLS_PER_RUN;
-    // failedRoutes: the routing client's deterministic-failure memo
-    // (route input hash -> NO_ROUTE / INVALID_*), created empty here
-    // because the budget is the one per-run object every
-    // RouteRequestContext already carries; only the client reads or
-    // writes it -- seeding it on its first lookup from the persisted
-    // negative cache (dtp.routeFailureCache, 24h TTL) and writing each
-    // new broker failure through to that store (technical design
-    // §11.1). productive: the client's count of attempts that returned
-    // a route or a newly recorded deterministic failure.
-    // attemptDeadlineMs: the wall-clock instant after which the client
-    // STARTS no broker attempt (§11.2) -- UrlFetchApp has no per-call
-    // timeout, so admission is the only bound: one worst-case attempt
-    // (BROKER_ATTEMPT_ALLOWANCE_MS) must still fit before
-    // EXECUTION_BUDGET_MS; the card gets a short start window instead.
+    // failedRoutes, productive and attemptDeadlineMs are the routing
+    // client's per-run state (technical design §11.1, §11.2).
     routeBudget = {
       remaining: initialBudget, failedRoutes: new Map(), productive: 0,
       attemptDeadlineMs: isDiagnostic
         ? runStart + DIAGNOSTIC_ATTEMPT_WINDOW_MS
         : runStart + EXECUTION_BUDGET_MS - BROKER_ATTEMPT_ALLOWANCE_MS };
 
-    // The title pattern is compiled ONCE here, after validation passed
-    // it, and handed to every eligibility evaluation -- never compiled
-    // per event, never cached in module state, never an unvalidated
-    // pattern (technical design §9.1, §9.3). Null when disabled.
+    // Compile the title pattern once per run; null when disabled
+    // (technical design §9.1, §9.3).
     const titleMatcher = compileTitleMatcher(settings);
 
-    // Upcoming events first, then in-progress and lookback events. The
-    // listing arrives in API response order; without reordering, past
-    // events can exhaust the route budget while the appointment the user
-    // is about to drive to sits unplanned (technical design §23.2).
-    // Events without timestamps (cancelled tombstones) sort last.
+    // Upcoming events first, then in-progress and lookback events; events
+    // without timestamps sort last (technical design §23.2).
     const orderedSources = orderForPlanning(
       sourceEvents.map(normalizeCalendarEvent), now);
 
     for (const event of orderedSources) {
-      // Approaching planning's own tier boundary (technical design
-      // §23.1 -- PLANNING_BUDGET_FRACTION, ahead of the evidence tier:
-      // route calls at seconds each could otherwise burn straight
-      // through the evidence passes' slice of the deadline and starve
-      // the absence-gated work they license): stop planning, but FIRST
-      // give every unprocessed source a failed outcome
-      // (EXECUTION_BUDGET_EXCEEDED). Absence from planningOutcomes plus a
-      // complete scan reads as orphaned -- a bare break would hand
-      // deletion authority over the remaining sources' companions to the
-      // degradation path (technical design §23.1).
+      // At planning's tier boundary, mark every unprocessed source failed
+      // (EXECUTION_BUDGET_EXCEEDED), then stop (technical design §23.1).
       if (elapsedExceedsPlanningBudget(runStart)) {
         markRemainingSourcesFailed(orderedSources, event, planningOutcomes);
-        // A filtered target among the just-marked sources is handled by
-        // the single post-loop synthesis site, which reads its failed
-        // outcome from planningOutcomes (technical design §17.1).
+        // A filtered target among them is handled by the post-loop
+        // synthesis (technical design §17.1).
         break;
       }
       try {
-        // A non-cancelled TIMED event whose start or end instant could not
-        // be read (technical design §8.1, §8.2; an all-day event with an
-        // unreadable date falls to §9.2 step 4 instead) -- the shared predicate, which
-        // §15.2.3's live-parent evaluation applies too: a per-event FAILED
-        // outcome, companions preserved (§17.3), nothing deleted on the
-        // strength of an unreadable timestamp, and eligibility never sees
-        // a null-timed event that is not a tombstone. Retryable (the
-        // source went unprocessed, §17.4), folded into result.errors, and
-        // carried to the card by the §17.1 synthesis as the reason, so
-        // the card names the cause instead of UNEXPECTED_ERROR (the
-        // offending value itself is in the error detail, §4.5). Checked
-        // BEFORE the directive parse: nothing of such an event is read.
+        // A non-cancelled timed event with an unreadable start or end gets a
+        // failed outcome, CALENDAR_EVENT_INVALID (technical design §8.2).
+        // Checked BEFORE the directive parse: nothing of such an event is read.
         if (hasUnreadableTimestamps(event)) {
           const invalid = failedOutcome("CALENDAR_EVENT_INVALID", event,
             { start: event.start, end: event.end });  // §18.1 details
           planningOutcomes.set(event.id, invalid);
           logWarning("CALENDAR_EVENT_INVALID", invalid.error);  // the value's one path to the log
-          // No in-loop capture: there is no EligibilityResult to carry
-          // (EventDiagnostics.eligibility is non-nullable), so a filtered
-          // target is handled by the single post-loop synthesis site,
-          // which passes this code through to the card (§4.5, §17.1).
+          // No in-loop capture: the post-loop synthesis passes this code
+          // through to the card (technical design §4.5, §17.1).
           continue;
         }
         const directives = parseDirectives(event.description);
         const eligibility =
           evaluateEligibility(event, directives, settings, window, titleMatcher);
 
-        // Computed in the engine because the diagnostic capture needs it
-        // even when planning never runs or fails before specs exist -- the
-        // card's effectiveBufferMinutes cannot be inferred from timestamps
-        // that were never produced (technical design §17.6).
+        // The engine computes the effective buffer for the diagnostic capture
+        // (technical design §17.6).
         const effectiveBuffer = effectiveBufferMinutes(directives, settings);
 
         if (!eligibility.eligible) {
@@ -1314,29 +1034,16 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
               event, eligibility, directives, null, null, effectiveBuffer);
           }
 
-          // A source edited past MAX_SOURCE_DURATION breaks the observability
-          // guarantee: it stays readable while its companions may sit behind
-          // observeStart, where the window read above cannot see them. Keyed
-          // on the duration, not the reason -- a multi-day all-day conversion
-          // strands companions the same way but classifies ALL_DAY_EVENT
-          // before the duration is ever tested (technical design §15.2.6).
-          // Skipped on filtered diagnostics: §17.1 skips the cleanup passes,
-          // and the targeted read already listed this parent's companions
-          // unbounded -- the comparator sees them without a second fetch.
-          // Skipped, too, when an earlier lookup at this same version
-          // (rawEtag) returned nothing but preserved records: an overlong
-          // source is ineligible whatever the settings, so no companion
-          // was generated for it since, and stranding always arrives with
-          // the edit that changes the etag (§15.2.6).
+          // Unbounded companion lookup for an overlong source with a role
+          // unobserved and not recorded clean (technical design §15.2.6).
           if (!options.eventIdFilter &&
               sourceExceedsDurationCap(event) &&
               !bothRolesObserved(observedByKey, event.id) &&
               !overlongLookupKnownClean(overlongClean, event)) {
             const found = listCompanionsByParent("primary", event.id);
             strandedOverlong.push(...found);
-            // Record clean only when nothing here is deletable, now or
-            // later; anything else drops the entry so the next run looks
-            // again and confirms. A throw above changes nothing.
+            // Record the source clean only when every return is a preserved
+            // record; else drop its entry (technical design §15.2.6).
             const stale = overlongClean.findIndex(
               entry => entry[0] === event.id);
             if (stale !== -1) overlongClean.splice(stale, 1);
@@ -1351,27 +1058,15 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
 
         if (settings.workingLocation.enabled && options.eventIdFilter) {
           // Dates, not the NormalizedEvent's ISO strings -- the unfiltered
-          // call above passes calculateWindow's Date outputs, and a mixed
-          // signature would make every diagnostic throw inside the safe
-          // wrapper and degrade the origin to default with a spurious
-          // WORKING_LOCATION_UNAVAILABLE warning.
+          // call above passes calculateWindow's Date outputs.
           workingLocations = fetchWorkingLocationsSafely(
             new Date(event.startMs), new Date(event.endMs));  // parsed once, §8.1
         }
 
         const origin = resolveOrigin(event, directives, settings, workingLocations);
 
-        // Null means every fallback bottomed out at a blank default origin
-        // (technical design §10.4). Reachable only on dry runs -- writeReady
-        // gates write mode on a configured default -- and it must become a
-        // per-event FAILED outcome here, in this explicit branch: the
-        // per-event containment below would catch a throw, but as a
-        // generic code with no in-loop capture, while §10.4 promises the
-        // diagnostic reports MISSING_DEFAULT_ORIGIN with its
-        // reset-the-origin guidance. The branch exists for reason-code
-        // fidelity and the capture, not to prevent silence. failed
-        // preserves existing companions like any other planning failure
-        // (§17.3).
+        // Null origin: a per-event failed outcome, MISSING_DEFAULT_ORIGIN,
+        // captured for the diagnostic (technical design §10.4).
         if (!origin) {
           const outcome = failedOutcome("MISSING_DEFAULT_ORIGIN", event);
           planningOutcomes.set(event.id, outcome);
@@ -1382,59 +1077,35 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
           continue;
         }
 
-        // A directive that named an unconfigured home/office origin fell
-        // back to default -- the user's explicit selection was ignored, and
-        // §10.2 requires that to be visible, not silent (technical design
-        // §18.2, DIRECTIVE_ORIGIN_UNCONFIGURED). Compared by NAME, not by
-        // source: an honored `origin=default` directive resolves with source
-        // "directive" (technical design §10.2) and must not warn.
+        // Warn when a directive's named origin fell back to default, compared
+        // by name, not by source (technical design §10.2, §18.2).
         if (directives.origin && origin.name !== directives.origin) {
           recordRunWarning("DIRECTIVE_ORIGIN_UNCONFIGURED", null);
         }
 
-        // eligibility.matchedBy travels with the context: the companion type
-        // follows the MATCH, not the source type -- an OOO source qualified
-        // through the title pattern gets ordinary companions (technical
-        // design §12.6, AC-ELIG-007), and only the match can tell those
-        // paths apart.
+        // matchedBy travels with the context: the companion type follows the
+        // match, not the source type (technical design §12.6).
         const context = buildProviderContext({
           event,
           directives,
           settings,
           origin,
           matchedBy: eligibility.matchedBy,
-          // The desired role set, derived once here from the eligibility
-          // just evaluated (technical design §12.5) -- the provider never
-          // re-evaluates eligibility, and §15.2.3's evaluation derives
-          // the same set for a fetched parent.
+          // The desired role set, derived once from the eligibility just
+          // evaluated (technical design §12.5).
           desiredRoles: routeFreeDesiredRoles(eligibility),
           now,
           routeBudget,
           correlationId,
-          // The resolved companions themselves, not just their cache
-          // triplets: getGeneratedEventSpecs applies the §15.2.9 freeze
-          // (strictly concluded + anchor equality + not provably live)
-          // before routing, and a triplet-only context could not
-          // recognize the record. Per role the SAME-ANCHOR companion,
-          // whatever its state -- among several, an undisplaced record
-          // first, then an undisplaced live copy, then a displaced one,
-          // ties by greatest updatedMs then smallest id, so the provider
-          // freezes the record the comparator keeps; else a live one
-          // over a record (§12.1.1).
+          // The resolved companions per role, not just their cache triplets
+          // (technical design §12.1.1, §15.2.9).
           observedCompanions: companionsFor(observedByKey, event, now)
         });  // named fields: a new one can never shift its neighbours
 
         // Global, not namespaced: Apps Script files share one namespace
-        // and the skeleton declares the bare function -- a qualified call
-        // would ReferenceError on the first eligible event.
-        // Routing failures come back as a FAILED OUTCOME, never a throw
-        // (technical design §12.1.2): the provider catches every
-        // registry-coded getRouteDuration throw -- ROUTE_BUDGET_EXCEEDED,
-        // NO_ROUTE, BROKER_*, the attempt-deadline
-        // EXECUTION_BUDGET_EXCEEDED -- and returns it with the routes
-        // resolved before it, so the capture below runs for them and the
-        // card names the code (§20.3). Only an uncoded throw reaches the
-        // containment catch.
+        // and the skeleton declares the bare function.
+        // Routing failures come back as a failed outcome, never a throw; only
+        // an uncoded throw reaches the catch (technical design §12.1.2).
         const outcome = getGeneratedEventSpecs(context);
         planningOutcomes.set(event.id, outcome);
 
@@ -1447,67 +1118,23 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
           desiredSpecs.push(...outcome.specs);
         }
       } catch (eventError) {
-        // One poisoned source must not fail the run: with cursor writes
-        // application-gated (technical design §7.2.1), a run-wide throw
-        // from a deterministically malformed event would freeze the
-        // scan chain at its slice forever. failed preserves the
-        // source's companions like any planning failure (§17.3) and is
-        // NOT silent: buildRunResult folds the outcome's error into
-        // result.errors, and a RETRYABLE failed outcome -- this one
-        // always is: UNEXPECTED_ERROR is retryable by definition, and
-        // a preserved registry code carries its own flag -- caps a
-        // non-dry run at partial (§17.4), so the counter is never
-        // reset over unplanned work and the next run re-plans
-        // (transient throws retry naturally). The raw throw is logged here; the outcome carries
-        // the registry record. A throw already carrying an §18.2
-        // registry code KEEPS it -- the overlong branch's Calendar read
-        // can throw a transient CALENDAR_READ_FAILED, and blanket
-        // UNEXPECTED_ERROR would misclassify a routine API blip as an
-        // internal error, losing the registry's retryability; only
-        // unrecognized throws code UNEXPECTED_ERROR.
+        // Containment: a throw becomes this source's failed outcome and keeps
+        // any registry code it carries (technical design §17.4, §18.2).
         const failureCode =
           registryCodeOf(eventError) || "UNEXPECTED_ERROR";
         logWarning(failureCode, eventError);
         planningOutcomes.set(event.id, failedOutcome(failureCode, event));
-        // A filtered target is handled by the single post-loop
-        // synthesis site, which reads this failed outcome.
       }
     }
 
-    // The SINGLE synthesis site for every way the target can lack a
-    // captured payload (technical design §17.1). Both loop branches
-    // capture, so a filtered run with no payload here means the loop
-    // never captured for the target: the id resolved no source event
-    // (gone, or a companion's parent reference points at a purged
-    // event), the planning-tier boundary marked it failed before its
-    // iteration ran, its timestamps were unreadable (the §8.2 `continue`
-    // above), or its iteration threw into the per-event containment.
-    // Synthesize rather than return null -- silence is
-    // the failure mode the targeted read exists to eliminate -- and
-    // synthesize the TRUTH: a failed outcome's own error code
-    // (EXECUTION_BUDGET_EXCEEDED, CALENDAR_EVENT_INVALID, UNEXPECTED_ERROR)
-    // for an event the targeted read just returned, never a not-found the user would
-    // read as "this event does not exist" (technical design §4.5).
+    // The single synthesis site for a filtered run whose loop captured no
+    // payload for the target (technical design §17.1, §4.5).
     if (options.eventIdFilter && !eventDiagnostics) {
       const targetOutcome = diagnosticTargetId
         ? planningOutcomes.get(diagnosticTargetId)
         : null;
-      // failed outcomes carry error by contract (technical design
-      // §17.4); the || is defense in depth, not license to omit it.
-      // CLAMPED to the §4.5 EligibilityReason enum: the containment
-      // catch deliberately preserves recognized registry codes in the
-      // outcome, but the card's reason rendering is exhaustive over
-      // §4.5, so a non-synthesis code renders as UNEXPECTED_ERROR here.
-      // Membership in SYNTHESIS_REASONS -- the explicit, short list of
-      // planning-failure codes that double as reasons -- is the test,
-      // never the whole enum: a registry code that merely shares a
-      // reason's name must not reach the card with the reason's meaning.
-      // The
-      // true code still lands in result.errors (the buildRunResult
-      // fold) and the log for diagnosis -- the card itself renders
-      // eventDiagnostics, not errors, on this path, and shows the
-      // clamped reason; reopening the card retries the whole scoped
-      // run anyway, which is all a transient code would invite.
+      // The target's failed-outcome code; the reason below is clamped to
+      // SYNTHESIS_REASONS (technical design §4.5, §17.4).
       const failedCode = targetOutcome && targetOutcome.state === "failed"
         ? (targetOutcome.error || { code: "UNEXPECTED_ERROR" }).code
         : null;
@@ -1519,9 +1146,6 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
           : diagnosticRedirected ? "PARENT_NOT_FOUND" : "EVENT_NOT_FOUND");
     }
 
-    // A filtered diagnostic already read only the opened event's
-    // companions (the targeted read above), so the comparator naturally
-    // sees nothing it could misreport as another parent's orphans.
     const diff = compareDesiredAndObserved(
       desiredSpecs,
       observedGenerated,
@@ -1531,45 +1155,19 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
            // companions are preserved on every deletion path
     );
 
-    // Route economics, written HERE by the engine -- the one holder of
-    // the RouteBudget, which never reaches the result otherwise
-    // (technical design §4.11). routeBudgetExhausted together with
-    // routeAttemptsProductive > 0 is the §23.4 "exhausted route budget"
-    // continuation cause -- a budget burned entirely on transient or
-    // deployment-level failures bought nothing a pass could build on:
-    // continuationStillUseful reads both off the result, never off
-    // ROUTE_BUDGET_EXCEEDED outcomes, which are continuable: false.
+    // Route economics, written by the engine, the one holder of the
+    // RouteBudget (technical design §4.11, §23.4).
     diff.diagnostics.routeAttemptsUsed =
       initialBudget - routeBudget.remaining;
     diff.diagnostics.routeBudgetExhausted = routeBudget.remaining <= 0;
     diff.diagnostics.routeAttemptsProductive = routeBudget.productive;
-    // Coverage, written here too (technical design §4.11): did this run
-    // list the CURRENT window completely? scanComplete is already false
-    // on every cursor-offered run (above), and a scoped run's targeted
-    // read reports true for its one parent only, so the scope is
-    // excluded explicitly. The one carrier of §23.4's current-window
-    // condition: cause 5 (evidence lookups cut short -- the suppressed
-    // counts -- or continuable failures) requires it, and cause 4 (an
-    // unfinished scan) is !coveredCurrentWindow && !chainFinished.
+    // Coverage: whether this run listed the current window completely,
+    // scoped runs excluded (technical design §4.11, §23.4).
     diff.diagnostics.coveredCurrentWindow =
       !options.eventIdFilter && scanComplete;
 
-    // Merge the pre-planning shrink cleanup (above) into the diff,
-    // contributing ONLY events the window listing did not observe. A
-    // §7.2.1 cursor pinned to a pre-shrink observation range can
-    // co-observe an event this scan also found, and the comparator's
-    // classification of an observed event WINS: a companion matched to
-    // a still-planned key is queued as an update or replace -- §14.5's
-    // delete-first ordering would destroy the very event it is
-    // repairing -- while an ineligible parent's companion is already
-    // queued for deletion, and a second queued id 404s into a partial
-    // run (technical design §15.2.6, §7.6). A co-observed event STAYS
-    // in cleanup.events: the high-water gate's resolvedAll is satisfied
-    // by whatever applied write the classification produced. The
-    // cleanup state travels with the diff -- merging the events into
-    // deletes and discarding the rest would leave no path to ever lower
-    // the high-water mark, and every later run would repeat the full
-    // scan of the vacated range.
+    // Merge the pre-planning shrink cleanup into the diff, contributing only
+    // events the window listing did not observe (technical design §7.6).
     const windowObservedIds = new Set(
       observedAll.map(event => event.id));  // keyless included: their
       // deletion is queued once, below, not via the cleanup merge
@@ -1578,236 +1176,61 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
         event => !windowObservedIds.has(event.id))
     );
 
-    // Unmanageable keyless events delete on ANY scan that observed
-    // them, complete or truncated: the corruption is observed on the
-    // resource itself -- evidence in hand, no absence proof needed --
-    // and §15.3 is satisfied by the verified marker alone. An
-    // out-of-range keyless stray is the accepted §8.1 residual --
-    // remove-all still reaches it.
+    // Unmanageable keyless events delete on any scan that observed them
+    // (technical design §8.1, §15.3).
     diff.deletes.push(...unmanageableCorrupt);
 
-    // Deduplicate the overlong lookup's returns by id, excepting
-    // concluded records. An overlong source with one companion still
-    // observed already has that companion queued by the comparator
-    // (ineligible parent), and listCompanionsByParent returns both
-    // roles -- queuing the same id twice makes the second delete 404
-    // and marks an otherwise clean cleanup run partial. And an ended,
-    // undisplaced block is a trip that happened -- the source growing
-    // overlong afterward does not un-happen it (technical design
-    // §15.2.6, §15.2.9).
+    // Deduplicate the overlong lookup's returns by id, excepting preserved
+    // records (technical design §15.2.6, §15.2.9).
     const queuedDeleteIds = new Set(diff.deletes.map(event => event.id));
     diff.deletes.push(
       ...strandedOverlong.filter(event =>
         !queuedDeleteIds.has(event.id) && !isPreservedRecord(event, now))
     );
 
-    // A companion the user dragged beyond the observation range is
-    // invisible to a complete scan; creating blindly would leave the moved
-    // event stranded as a permanent duplicate. Each pending create's
-    // parent gets one unbounded ownership lookup; a match with the same
-    // parent|role key restores the dragged companion, classified like an
-    // in-window match -- an update ordinarily, a REPLACE when eventType
-    // differs (the field is immutable, so a restoration folded into
-    // update would emit a patch Calendar rejects on every run --
-    // technical design §15.2.5, §15.2.7). A provably concluded match
-    // is classified as the comparator would classify it co-observed:
-    // a different-anchor record is passed over (the create proceeds);
-    // a same-anchor record is restored for an unflagged spec (the role
-    // is provably live) and frozen for an inBand one -- the create is
-    // withdrawn and the record stays (§15.2.9). Several same-key
-    // matches resolve as §13.5's convergence would co-observed: the
-    // freeze wins for an inBand spec with a same-anchor record left;
-    // otherwise ONE match (§13.5's canonical selection) is restored.
-    // Either way every match not kept is queued for deletion as a
-    // duplicate, deduplicated by id: under the freeze ONE same-anchor
-    // record is kept (§13.5's selection among them) and every other
-    // match is deleted -- further same-anchor records included, as
-    // redundant copies of the same trip (redundancy is not record); the
-    // preserved-record exception spares every OTHER record (§15.2.7
-    // rule (2)) -- what the comparator does to a pinned key's
-    // co-observed copies (§15.2).
-    //
-    // §23.1: apply already-computed safe diffs only IF SUFFICIENT TIME
-    // REMAINS. On a run already at the deadline, starting the restoration
-    // lookups and applyDiff risks a hard kill mid-apply -- no catch runs,
-    // no status is saved, no continuation is enqueued. Skipping leaves a
-    // clean partial: the diff is recomputed next run, and reconciliation
-    // is idempotent.
+    // Apply already-computed diffs only if sufficient time remains
+    // (technical design §23.1).
     let outOfTime = elapsedExceedsExecutionBudget(runStart);
 
-    // Takes the cleanup state too: a companion dragged into a vacated
-    // range beyond a shrunken horizon is in BOTH lists -- queued for
-    // deletion by the shrink cleanup and wanted back by this pass.
-    // Restoration wins: the event is removed from diff.deletes (or
-    // applyDiff would delete the freshly restored event) but STAYS in
-    // cleanup.events -- the high-water gate below checks resolvedAll,
-    // satisfied by the applied restoration write, so a failed
-    // restoration holds the mark like a failed delete instead of
-    // stranding the event beyond the horizon (technical design
-    // §15.2.7, §17.5). Skipped when out of time on a write
-    // run: its unbounded lookups only matter to an application that will
-    // not happen.
-    // Skipped for scoped diagnostics: the targeted read above already
-    // performed this exact unbounded companion lookup for the one parent
-    // this run compares, so every managed companion -- in-window or not --
-    // is already in the observed set and no pending create can have an
-    // invisible match. Re-querying would pay a redundant Calendar round
-    // trip on the latency-sensitive card-open path, and a failure of that
-    // redundant call would fail an otherwise complete diagnosis
-    // (technical design §15.2.7, §17.1).
+    // Restoration pass: one unbounded ownership lookup per pending create's
+    // parent, restoring a same-key match (technical design §15.2.7).
     if (!options.eventIdFilter && (options.dryRun || !outOfTime)) {
-      // Budget-aware INSIDE the pass, not just gated ahead of it: one
-      // unbounded lookup per pending create can consume the remaining
-      // runtime on a large diff. The guard is the EVIDENCE threshold --
-      // its own tier past the bulk-listing one, which a too-large
-      // calendar's window listing exhausts before this pass starts --
-      // and it fires with application headroom deliberately left: when
-      // it cuts the pass short, the pass SUPPRESSES every create it has
-      // not resolved (out of diff.creates, counted in
-      // suppressedCreates) and application proceeds with the rest --
-      // non-dry only: a dry run applies nothing, so unresolved creates
-      // stay in the preview diff, counted as unverified.
-      // Relying on the execution-budget re-check below to block them
-      // instead would let unresolved creates through: the evidence
-      // threshold fires long before that check turns true, and an
-      // unresolved create applied blindly is the duplicate this pass
-      // exists to prevent. Creates whose key collides with a
-      // shrink-cleanup delete are resolved DIRECTLY against the
-      // in-memory stranded event before any lookups -- the match is
-      // already in hand, so no colliding create can ever be suppressed
-      // and no delete needs withholding (technical design §15.2.7,
-      // §23.1). `now` is the run's injected clock: the pass classifies
-      // concluded records (isConcludedRecord) exactly as the comparator
-      // and provider do, never on a wall-clock read (§15.2.7, §15.2.9).
+      // Budget-aware inside the pass: the evidence-threshold guard suppresses
+      // unresolved creates, non-dry only (technical design §15.2.7, §23.1).
       resolveOutOfWindowCompanions(diff, cleanup, options.dryRun,
         () => elapsedExceedsEvidenceBudget(runStart), now);
       outOfTime = elapsedExceedsExecutionBudget(runStart);
     } else if (!options.eventIdFilter) {
-      // Out of time before the pass could start: every pending create
-      // is withheld for want of its lookup, and the §15.2.4 diagnostics
-      // contract (suppressed counts are RECORDED) plus the §19.6
-      // suppressed-work continuation cause must hold on this worst
-      // starvation path too. diff.creates itself stays intact --
-      // application is skipped wholesale below (technical design
-      // §15.2.7).
+      // Out of time before the pass could start: every pending create is
+      // counted as suppressed (technical design §15.2.7, §15.2.4).
       diff.diagnostics.suppressedCreates += diff.creates.length;
     }
 
-    // On an INCOMPLETE scan, orphan deletion upgrades to per-event
-    // evidence the same way creates do (technical design §15.2.3,
-    // §15.2.4): one parent point read per unmatched companion. Absent
-    // or cancelled proves the orphan and moves it into diff.deletes. A
-    // LIVE parent is evaluated in place through the route-free
-    // desired-state tests its own slice would apply -- planning-range
-    // overlap, eligibility, the desired role set, through the shared
-    // routeFreeDesiredRoles helper. A role the source does not want:
-    // delete. A role it wants whose desired span endedSpanRouteFree
-    // reports ended (so the parent's slice emits no spec): §12.5's
-    // shared rule -- keep the parent's UNDISPLACED same-anchor block (a
-    // record, or about to become one), delete every other candidate as
-    // stale, a displaced same-anchor block included, lenient record
-    // test excepted. A role still live, or in the return band: preserve
-    // this run. In the first case, no desired
-    // companion for the candidate's key means delete, whatever page the
-    // parent sat on -- except a preserved record (technical design
-    // §15.2.9's deletion-side test: concluded, or ended with an
-    // unusable anchor -- spared on every path, no read spent); a key
-    // still desired and live (or in the return band) preserves it this
-    // run -- the parent's own slice owns it, through the §15.2.7 lookup
-    // or, if it records the role ended, the §15.2.10 one; an ended
-    // desired key follows the shared rule above, never this branch.
-    // A read the guard cut off leaves it preserved and counted in
-    // suppressedDeletes. Without this pass a deleted source's
-    // companions would survive every truncated run; without the
-    // live-parent evaluation, a source and stale companion split across
-    // pagination slices would be preserved on every chain -- the
-    // parent's slice never observes the companion, and mere liveness
-    // would wave it through here. Skipped on scoped diagnostics
-    // (nothing is applied) and when out of time.
+    // Per-event evidence for orphans on an incomplete scan (technical
+    // design §15.2.3). Skipped on scoped diagnostics (nothing is applied).
     if (!options.eventIdFilter && !scanComplete &&
         (options.dryRun || !outOfTime)) {
       resolveUnmatchedCompanions(diff, planningOutcomes, window, settings,
         now, () => elapsedExceedsEvidenceBudget(runStart), titleMatcher);
       outOfTime = elapsedExceedsExecutionBudget(runStart);
     } else if (!options.eventIdFilter && !scanComplete) {
-      // Same contract as the creates side above (§15.2.4): companions
-      // whose point read never ran -- here, because the run hit the
-      // full deadline before the pass could start -- are counted, so
-      // diagnostics tell "gave up" from "found nothing" on the worst
-      // starvation path too. Concluded records are excluded from the
-      // count exactly as the pass itself excludes them: they are
-      // preserved on evidence, not for want of it, and no retry will
-      // ever act on them (technical design §15.2.9). diff.preserved
-      // itself stays intact.
+      // Out of time before the pass: count the unread companions, preserved
+      // records excluded (technical design §15.2.4, §15.2.9).
       diff.diagnostics.suppressedDeletes += diff.preserved.filter(
         event => !planningOutcomes.has(event.parentEventId) &&
                  !isPreservedRecord(event, now)).length;
     }
 
-    // Daily-only ownership sweep for companions moved outside the
-    // observation range whose parent no longer plans them (technical
-    // design §15.2.8). Restoration above is create-driven, so it never
-    // fires for such a parent; without this sweep the stray is permanent.
-    // The listing is updatedMin-bounded -- a stray was necessarily MOVED,
-    // and moves bump `updated`, so a full-history scan (which a read-only
-    // pass could never resume through) is not needed. Candidates are
-    // anchor-selected (parent time inside the maximal anchor band --
-    // from planStart minus the discovery slack and the duration cap,
-    // out to now (not planStart, which sits a lookback behind) plus the
-    // largest configurable horizon and the duration cap, so a window
-    // shrink cannot hide a stray -- and event id absent from the window
-    // read) so history costs almost nothing; each candidate parent gets one point read and
-    // a STATE decision: absent/cancelled parents delete (concluded
-    // records excepted -- deleting a past meeting does not un-happen
-    // the trip); live-but-out-of-window and in-window INELIGIBLE
-    // parents delete only DISPLACED candidates (observed outside the
-    // persisted anchor's companion span -- an undisplaced candidate
-    // aged out naturally and stays as history, technical design
-    // §15.2.8/§15.2.9); a PLANNED parent keeps its candidates
-    // (restoration owns them) unless the key is already satisfied
-    // in-window AND the candidate is not a concluded record (a
-    // reschedule leaves the record sharing the key with the new block
-    // by design) -- satisfied by an in-window event the comparator
-    // MATCHES to the key's desired spec, never by a different-anchor
-    // concluded record, which matches nothing (§15.2.9) while §15.2.7
-    // may be restoring this very candidate; a suppressed role's stray
-    // belongs to the §15.2.10 lookup below, which reaches it through
-    // an unbounded per-parent read no watermark gates, on this run or its continuation -- one
-    // rule, one pass; FAILED preserves. Deletes deduplicated by id like
-    // the overlong pass.
-    //
-    // Budget-aware on BOTH sides: gated on a fresh check (the restoration
-    // lookups above may have consumed what the earlier check saw), the
-    // listing stops paging early when the budget nears, and outOfTime is
-    // re-evaluated afterward -- paging a full-history listing into
-    // applyDiff with the budget spent is the hard-kill-mid-apply the gate
-    // exists to prevent. A sweep skipped or truncated acts on days-old
-    // state anyway; the remainder waits for tomorrow's daily run.
-    // Gated on scanComplete as well: "not evaluated this run" is only
-    // trustworthy when the window read evaluated everything -- on a
-    // truncated read an unretrieved in-window source has no outcome and
-    // its healthy companion would look like an out-of-window stray
-    // (technical design §15.2.8, same hazard as §15.2.4). Takes the FULL
-    // observed list (observedAll, keyless events included), not the key
-    // index: candidates are identified by event id, and a window-observed
-    // keyless corrupt event, whose deletion is already queued above,
-    // must not read as absent from the window.
-    // Takes the injected clock: updatedMin and the anchor band must both
-    // derive from the same `now`, and the sweep watermark
-    // (dtp.sweepCompletedAt) stretches both over any gap of skipped or
-    // incomplete sweeps.
+    // Daily-only ownership sweep for companions moved outside the observation
+    // range whose parent no longer plans them (technical design §15.2.8).
     let sweep = null;
     if (options.reason === "daily-trigger" && scanComplete &&
         !elapsedExceedsEvidenceBudget(runStart)) {
       sweep = sweepOutOfWindowCompanions(
         observedAll, planningOutcomes, window, now,
         () => elapsedExceedsEvidenceBudget(runStart));
-      // Never delete what a restoration targets: the sweep runs after
-      // the §15.2.7 pass, and applyDiff orders deletes first (§14.5),
-      // so a colliding delete would destroy the event being restored
-      // and 404 its update. Filtered out of sweep.events itself, so the
-      // watermark's deletedAll(sweep.events) check below does not wait
-      // on a delete that was never queued (technical design §15.2.8).
+      // Drop sweep deletes that a restoration in this diff targets
+      // (technical design §15.2.8).
       const restoredIds = new Set([...diff.updates, ...diff.replaces]
         .map(entry => entry.observed.id));
       sweep.events = sweep.events.filter(
@@ -1816,57 +1239,19 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       diff.deletes.push(
         ...sweep.events.filter(event => !queuedIds.has(event.id))
       );
-      // "Gave up under the budget" must be distinguishable from "found
-      // nothing" (technical design §15.2.8, §4.11).
+      // Record whether the sweep ran to completion (technical design
+      // §15.2.8, §4.11).
       diff.diagnostics.sweepComplete = sweep.sweepComplete;
       outOfTime = elapsedExceedsExecutionBudget(runStart);
     }
 
-    // Roles §12.5 suppressed -- zeroed out of existence, or already
-    // ended -- produce no pending create, so neither restoration
-    // (create-driven) nor the route-free §15.2.3 evaluation can delete
-    // a stale block the scan never observed (technical design
-    // §15.2.10). Incomplete scans (the
-    // split-page hazard), daily runs (the out-of-observation
-    // backstop), and continuations (the drain path for suppressed-role
-    // work deferred behind the sweep) perform the targeted per-parent
-    // lookup for
-    // "zero" keys with no LIVE observed companion (a key observed
-    // only as a concluded record stays in the population -- the
-    // comparator preserves the record and cannot reach an unobserved
-    // stale block sharing the key) and EVERY "ended" key (the
-    // provider's emission rule is the test, §12.5); complete
-    // calendar-trigger and manual scans skip it -- the comparator
-    // handled the observed case, and the rest can wait a day. Evidence tier, LAST
-    // on it -- after the sweep: this pass's chronic population (standing
-    // suppressed-role keys with nothing to delete) is bounded but never
-    // drains, so placing it ahead of the sweep could starve the sweep
-    // permanently, while its own genuine work, if deferred behind the
-    // sweep, drains through the suppressed-work continuation (which
-    // runs no sweep) when the scan covered the current window -- for
-    // ONE CYCLE of its population a day: cut-off keys count in
-    // suppressedDeletes only while that cycle is open -- and on
-    // a chain at the slice's next read, resumed from that population's
-    // own rotation point. Preserved records are excepted from the
-    // resulting deletes.
+    // Suppressed-role cleanup: runs on incomplete scans, daily runs and
+    // continuations, last on the evidence tier (technical design §15.2.10).
     const suppressedRoleEligible = !options.eventIdFilter &&
       (!scanComplete || options.reason === "daily-trigger" ||
        options.reason === "continuation");
-    // ROTATED PER POPULATION: the population is walked in parent-id
-    // order, wrapping, starting after the stored resume entry whose
-    // point is a parent of THIS population (loadSuppressedLookupResume
-    // returns [point, origin] entries, one per population, found by
-    // membership), so the chronic no-op keys at its front cannot
-    // consume every pass before a later key with real work is reached
-    // -- and on a chain, where each pass sees one slice's population, a
-    // small front slice finished by every fresh run cannot erase a
-    // large slice's entry. CYCLE-BOUNDED: origin is the open cycle's
-    // start ("" the front) or null once the walk has looked up every
-    // parent since the cycle opened; cut-off keys count only while it
-    // is open, and the DAILY run reopens every cycle (origin := point),
-    // so a chronic population larger than one tier's lookups drives at
-    // most one cycle of continuations a day (technical design
-    // §15.2.10).
+    // Per-population rotation entries; the daily run reopens every cycle
+    // (technical design §15.2.10).
     const storedResume = loadSuppressedLookupResume();
     const resumeEntries = options.reason === "daily-trigger"
       ? storedResume.map(([point]) => [point, point])
@@ -1879,42 +1264,20 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
         resumeEntries);
       outOfTime = elapsedExceedsExecutionBudget(runStart);
     } else if (suppressedRoleEligible) {
-      // Deadline before the pass: run it with the guard already true
-      // -- zero lookups, every pending key counted into
-      // suppressedDeletes through the single population contract, so
-      // this starved branch cannot drift from the pass and the §15.2.4
-      // diagnostics contract and §19.6 continuation cause hold here
-      // too (§15.2.10).
+      // Deadline before the pass: run it with the guard already true -- zero
+      // lookups, pending keys counted (technical design §15.2.10).
       resolveSuppressedRoleCompanions(diff, planningOutcomes, observedByKey,
         now, () => true, resumeEntries);
     }
 
     let applied = null;
     if (!options.dryRun && !outOfTime) {
-      // applyDiff re-checks the budget BETWEEN operations and defers the
-      // remainder (ApplyResult.deferredOps) -- the single gate above
-      // cannot cover an arbitrarily large diff, and a hard kill mid-apply
-      // skips the catch, the status write, and the continuation
-      // (technical design §17.5, §23.1). deferredOps > 0 reports partial.
+      // applyDiff re-checks the budget between operations and defers the
+      // remainder (technical design §17.5, §23.1).
       applied = applyDiff(diff, runStart);
 
-      // Lower the mark only when every stranded event was RESOLVED --
-      // deleted, or realigned by an applied restoration write (a
-      // superseded event stays in cleanup.events; a failed restoration
-      // must hold the mark like a failed delete, technical design
-      // §15.2.7/§17.5) -- AND the cleanup scan was complete, never on a
-      // dry run. A truncated scan could delete its one retrieved page,
-      // satisfy the check, and strand every later page outside all
-      // future scans. A partial cleanup leaves the mark high so the
-      // next run retries.
-      //
-      // GUARDED, like every post-apply bookkeeping write: Calendar has
-      // already accepted this run's operations, and a Properties throw
-      // escaping to the boundary would rebuild the run as a failure with
-      // an empty diff -- a false record. Losing the write is safe by
-      // construction: an unlowered mark means the next run re-scans the
-      // vacated range and retries (technical design §18.2,
-      // BOOKKEEPING_PERSIST_FAILED).
+      // Lower the high-water mark once every stranded event is resolved and the
+      // cleanup scan was complete; guarded (technical design §17.5, §18.2).
       if (cleanup.shrunk && cleanup.scanComplete && applied.resolvedAll(cleanup.events)) {
         try {
           saveHighWater(window.observeEnd);
@@ -1923,13 +1286,8 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
         }
       }
 
-      // The sweep watermark is APPLICATION-gated, same rule as the mark
-      // above (technical design §15.2.8): a complete sweep whose deletes
-      // were deferred or never applied must not advance it -- the
-      // continuation cannot re-run the daily-gated sweep, and an advanced
-      // watermark shrinks the next sweep's bounds past the very strays
-      // this one found, stranding them permanently. Guarded like the
-      // mark: an unadvanced watermark just widens tomorrow's sweep.
+      // Advance the sweep watermark only after a complete sweep's deletes all
+      // applied; guarded bookkeeping (technical design §15.2.8).
       if (sweep && sweep.sweepComplete && applied.deletedAll(sweep.events)) {
         try {
           saveSweepWatermark(now);
@@ -1939,15 +1297,8 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       }
     }
 
-    // Persist the suppressed-role rotation points (§15.2.10) only when
-    // the lookups' deletes are not deferred: advancing past a key whose
-    // delete never applied would postpone it a whole cycle. A pass
-    // that completed a lookup replaces this population's entry with
-    // [last completed parent, origin after the pass]; other
-    // populations' entries pass through untouched; a pass cut off
-    // before any lookup completed returns its INPUT list unchanged (on
-    // a daily run, the reopened one), so this write is then no reset.
-    // Guarded bookkeeping; dry runs never write.
+    // Persist the suppressed-role rotation points only when nothing was
+    // deferred; guarded bookkeeping (technical design §15.2.10).
     if (!options.dryRun && suppressedLookup && applied &&
         applied.deferredOps === 0) {
       try {
@@ -1957,13 +1308,8 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       }
     }
 
-    // Persist the overlong-lookup clean list (§15.2.6) whether or not
-    // application ran: an entry asserts only what a lookup READ, never a
-    // write. A complete scan also drops entries whose parent its listing
-    // did not return (left the range, or deleted); the save truncates
-    // to OVERLONG_LOOKUP_CLEAN_MAX_ENTRIES, oldest dropped. Guarded
-    // bookkeeping -- a lost write costs one repeated lookup; dry runs
-    // never write.
+    // Persist the overlong-lookup clean list whether or not application ran;
+    // guarded bookkeeping (technical design §15.2.6).
     if (!options.dryRun && !options.eventIdFilter) {
       const listedIds = new Set(allEvents.map(event => event.id));
       const kept = scanComplete
@@ -1978,41 +1324,8 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       }
     }
 
-    // Execute the cursor decision made at listing time (§7.2.1) --
-    // HERE, past application, so a run that threw between the listing
-    // and this point never persisted anything. SAVES only when
-    // application ran, and are DRAIN-GATED (technical design §7.2.1):
-    // a slice that did not drain (sliceDrained: application deferred
-    // something, planning was cut short -- an EXECUTION_BUDGET_EXCEEDED
-    // or ROUTE_BUDGET_EXCEEDED outcome -- or a create was withheld for
-    // want of its restoration lookup) is HELD -- the continuation
-    // re-reads it on warm caches -- because an advanced cursor would
-    // postpone its starved work until its next fresh read, many chains
-    // away on exactly the calendars that chain. The hold is BOUNDED
-    // (shouldHoldSlice): only while the run made PROGRESS on the slice
-    // (an accepted write, or a fresh broker route -- NO_ROUTE /
-    // INVALID_* failures re-hitting the same cut-off are not progress,
-    // even when newly negative-cached, so they can never pin the
-    // chain), at most
-    // MAX_SLICE_HOLDS times in a row (the count travels in the cursor),
-    // and never on the daily run, so each daily cycle advances the
-    // chain (REQ-TRIGGER-002). A hold re-saves the HONORED offered
-    // cursor with holds + 1; a held rejected-token fallback or fresh
-    // saveIfNone run saves nothing. Write FAILURES do not hold it -- a
-    // persistently rejected write would freeze the chain forever, and
-    // failures retry whenever the slice is re-read.
-    // The chain's FINAL slice is gated the same way ("finishChain"): a
-    // hold re-saves the honored offered cursor at holds + 1 instead of
-    // clearing (there is no next token), an out-of-time skip leaves it
-    // stored, and either way the chain is NOT finished; only a released
-    // final slice, or a rejected-token fallback, clears it.
-    // A fresh complete scan's CLEAR runs on every non-dry run that
-    // reaches this point, an out-of-time skip included -- it is
-    // skip-safe, and a stale cursor retained across a fresh complete scan
-    // would capture the continuation this run's partial status
-    // schedules, resuming the moot pinned span instead of the current
-    // window. Guarded bookkeeping: a lost cursor restarts the scan
-    // from the front -- wasteful, never wrong (technical design §18.2).
+    // Execute the cursor decision made at listing time, past application:
+    // gated saves, bounded holds, clears (technical design §7.2.1).
     if (!options.dryRun && pendingCursorWrite) {
       try {
         const offered = pendingCursorWrite.offered;
@@ -2032,8 +1345,7 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
         } else if (pendingCursorWrite.action === "clear") {
           clearWindowScanCursor();
         } else if (!applied) {
-          // Application skipped for time: saves are application-gated,
-          // so nothing is written and the retry re-reads the slice.
+          // Application skipped for time: nothing is written.
         } else if (hold) {
           if (offered) {
             saveWindowScanCursor(
@@ -2043,8 +1355,7 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
           saveWindowScanCursor(pendingCursorWrite.cursor);  // holds: 0
         } else if (pendingCursorWrite.action === "saveIfNone" &&
                    !loadWindowScanCursor()) {
-          // saveIfNone: a fresh truncated run STARTS a chain only
-          // when none is stored -- the chain owns a pending cursor.
+          // A fresh truncated run starts a chain only when none is stored.
           saveWindowScanCursor(pendingCursorWrite.cursor);
         }
       } catch (persistError) {
@@ -2052,98 +1363,29 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
       }
     }
 
-    // Status is built from what Calendar ACCEPTED, not from what the diff
-    // proposed. applyDiff returns per-operation results (technical design
-    // §17.5); a rejected create or delete must reach the saved counts and
-    // the returned status, or the UI reports success over writes that
-    // silently failed (REQ-ERROR-006). ONE status rule (technical
-    // design §17.5), closed and complete: a non-dry run is `partial`
-    // when ANY holds -- an incomplete scan (diff.diagnostics.scanComplete
-    // false, every cursor-offered run included), suppressed creates or
-    // deletes (diff.diagnostics.suppressedCreates/suppressedDeletes >
-    // 0), a failed write, a deferred operation, an application skipped
-    // for time, or a retryable failed planning outcome -- and `success`
-    // otherwise, EVEN WHEN NOTHING WAS
-    // ACCEPTED: `failed` belongs only to the failure results that never
-    // reach this builder (the gates, the contract rejection, the
-    // boundary), so a run whose first write was rejected and whose rest
-    // was deferred still reaches the continuation below. A write-mode
-    // run with applied null (out of time before application) reports
-    // `partial` too, so the continuation machinery below reschedules
-    // the deferred work.
-    // planningOutcomes travels in: failed outcomes fold into
-    // result.errors, aggregated per registry code (a budget-marked
-    // slice can hold hundreds of identical records), and any RETRYABLE
-    // failed outcome caps a non-dry run at partial (technical design
-    // §17.4; a non-retryable one -- ROUTE_TOO_LONG's benign steady
-    // state -- reports its error without barring success, which one
-    // standing over-cap meeting would otherwise make permanently
-    // unreachable) -- without the parameter, a per-event containment
-    // failure would be invisible to status and the counter reset. The
-    // same pass writes diagnostics.continuableFailures -- the failed
-    // outcomes whose registry entry is continuable: true (technical
-    // design §4.11, §18.2) -- the one carrier by which they reach
-    // continuationStillUseful below, since the outcomes are dropped here.
+    // Build the result from what Calendar accepted, under the one status rule
+    // (technical design §17.5); failed planning outcomes fold in (§17.4).
     const result = buildRunResult(
       diff, applied, planningOutcomes, options, eventDiagnostics);
 
-    // Dry runs return their proposal but never persist it — and never
-    // touch continuation state or triggers. The stored last-run record is
-    // what the home card reports as the last outcome (technical design
-    // §19.5, §20.2); letting a diagnostic dry run overwrite it would
-    // present proposal counts as applied results, and letting one schedule
-    // a continuation would have a diagnostic mutating trigger state.
+    // Dry runs return their proposal but never persist it, and never touch
+    // continuation state or triggers (technical design §19.6, §20.2).
     if (!options.dryRun) {
-      // The engine, not the trigger layer, drives the continuation
-      // lifecycle (technical design §19.6): success drains the deferred
-      // work and resets the allowance; partial schedules the next pass.
-      // Chain completion does NOT reset the counter -- that would let a
-      // persistently-partial cause chain fresh scans forever; the daily
-      // run's unconditional reset (above) is the episode boundary that
-      // keeps the cap a bound without making one over-long chain a
-      // permanent disable (§19.6).
-      // The reset is guarded like the other post-apply bookkeeping: a
-      // stale counter is bounded harm (at most one episode's allowance,
-      // §19.6), while an escaping throw would falsify a successful run.
+      // The engine drives the continuation lifecycle: success resets the
+      // allowance, guarded (technical design §19.6).
       if (result.status === "success") {
         try {
           resetContinuationCount();
         } catch (persistError) {
-          // recordRunWarning works here too: the diagnostics object was
-          // created once and carried by reference into the result --
-          // same mechanism as the other two bookkeeping guards.
           recordRunWarning("BOOKKEEPING_PERSIST_FAILED", persistError);
         }
       }
-      // Re-enqueue only while a continuation can still HELP. The
-      // causes are stated ONCE, in technical design §23.4, and not
-      // restated here: continuationStillUseful reads them off the
-      // result -- applied, the route-economics and coverage diagnostics
-      // (coveredCurrentWindow) written after the comparator above, the
-      // suppressed counts, and diagnostics.continuableFailures written
-      // by buildRunResult -- plus chainFinished; never planning
-      // outcomes, never result.errors (which mixes in apply failures),
-      // never a list of codes.
+      // Re-enqueue only while a continuation can still help; the causes are
+      // stated once, in technical design §23.4.
       if (result.status === "partial") {
         if (continuationStillUseful(result, chainFinished)) {
-          // The continuation DISPOSITION is recorded here, where it is
-          // known, as diagnostics.continuation (technical design §4.11):
-          // "scheduled" (already-pending is fine -- a pass is coming
-          // anyway), "capReached" (the cap declined -- the state the
-          // card must show), "enqueueFailed". Status persistence copies
-          // it verbatim (§20.2) rather than deriving it from a boolean
-          // and a warning search, which a future default could turn
-          // into a false "scheduled".
-          //
-          // Guarded: ScriptApp trigger creation can fail (per-user
-          // trigger quota, transient ScriptApp error), and the partial
-          // result in hand describes operations Calendar already
-          // ACCEPTED. Letting the throw reach the boundary would rebuild
-          // the run as a generic failure with an empty diff -- an
-          // affirmatively false record. The truthful partial result is
-          // kept, the missing continuation becomes a warning plus the
-          // "enqueueFailed" disposition, and the deferred work waits for
-          // the daily backstop (REQ-TRIGGER-002).
+          // Guarded enqueue; the disposition is recorded here as
+          // diagnostics.continuation (technical design §4.11).
           try {
             result.diagnostics.continuation =
               enqueueContinuation().capReached ? "capReached" : "scheduled";
@@ -2153,61 +1395,27 @@ function runReconciliation(options) {  // the deployed entry point's name (17.1)
           }
         } else {
           // None of the §23.4 causes holds: nothing a pass could drain.
-          // The card must say so rather than promise a pass.
           result.diagnostics.continuation = "notUseful";
         }
       }
-      // Guarded HERE, not just in the boundary: if this save threw into
-      // the catch, a run Calendar fully accepted would be rebuilt as a
-      // failed result and -- should Properties recover for the retry --
-      // persisted as an affirmatively FALSE failure record with zero
-      // applied counts (REQ-ERROR-006 violated in storage). A persistence
-      // outage must degrade to "truthful result returned, stored record
-      // stale, warning attached", never to a lie about what Calendar did.
+      // Guarded status save (technical design §18.2).
       saveRunStatusGuarded(result);
     }
     return result;
   } catch (error) {
-    // Top-level failures become results, not silent throws. The window
-    // read or anything else run-wide can fail; without this boundary the
-    // trigger returns nothing structured and the home card keeps
-    // reporting a stale prior success (technical design §18.2:
-    // CALENDAR_READ_FAILED, UNEXPECTED_ERROR).
+    // Top-level failures become results, not silent throws (technical
+    // design §18.2: CALENDAR_READ_FAILED, UNEXPECTED_ERROR).
     const failure = buildFailureResult(error, options);
     if (!options.dryRun) {
-      // Guarded: with the success-path save guarded above, a throw
-      // landing here is a genuine run failure -- but Properties may be
-      // down too, and retrying the write unguarded would throw PAST this
-      // boundary: callers would get no result at all, the one thing the
-      // boundary guarantees. The failure joins the RETURNED result's
-      // warnings (the result is still in hand here, unlike the
-      // finally-block spend record) and is logged.
+      // Guarded save of the failure record (technical design §18.2).
       saveRunStatusGuarded(failure);
     }
     return failure;
   } finally {
-    // The REFUND half of the reservation (technical design §20.3): the
-    // full allowance was reserved before routing, so what was not spent
-    // is returned here -- in the finally, because a diagnostic that
-    // throws AFTER its broker calls still spent them, and the unspent
-    // remainder should come back either way. Refunded under the lock
-    // this run still holds.
-    //
-    // Guarded, with the lock release in an INNER finally: the refund is
-    // itself a User Properties write and can throw. Unguarded, that
-    // throw would replace the structured result this function is
-    // returning AND skip the release below -- an accounting failure must
-    // not cost the run its result or strand the lock until timeout. The
-    // result is already built, so the failure can only be LOGGED
-    // (DIAGNOSTIC_SPEND_RECORD_FAILED) -- and a lost refund is the SAFE
-    // side of the reservation: the hour under-grants until the bucket
-    // rolls over, it never over-spends (technical design §18.2, §20.3).
+    // Refund the unspent diagnostic allowance; guarded, with the lock
+    // release in an inner finally (technical design §18.2, §20.3).
     try {
-      // Skipped when nothing was granted: a reservation that failed
-      // closed reserved nothing, so there is nothing to return -- and
-      // the refund itself is a DECREMENT, never an absolute write, so
-      // it cannot clobber the bucket on recovery (technical design
-      // §20.3).
+      // Skipped when nothing was granted (technical design §20.3).
       if (isDiagnostic && routeBudget && initialBudget > 0) {
         refundDiagnosticAllowance(routeBudget.remaining, now);
       }

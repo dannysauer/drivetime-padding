@@ -1,8 +1,8 @@
 /**
- * Trigger and command entrypoints only. Technical Design section 3.1.
- *
- * Function names here are referenced by the manifest and by installed
- * triggers, so they are part of the deployed contract.
+ * Trigger and command entrypoints only.
+ * Function names here are part of the deployed contract: the manifest and
+ * installed triggers reference them.
+ * Technical Design section 3.1.
  */
 
 function onPrimaryCalendarChanged() {
@@ -14,21 +14,14 @@ function runScheduledReconciliation() {
   const now = new Date();  // the handler is the clock boundary
   const result = runReconciliation({ reason: 'daily-trigger', now });
   if (result.status === 'skipped') {
-    // Another execution holds the user lock: the daily run itself waited for
-    // tomorrow, and so does its repair (Technical Design 19.2's accepted
-    // residual).
+    // Another execution holds the user lock: the daily run and its
+    // trigger repair both wait for tomorrow. Technical Design section 19.2.
     return result;
   }
-  // The AUTOMATIC trigger-repair path (Technical Design 19.3): every daily
-  // firing re-derives the maintenance hour from the user's current Calendar
-  // time zone and replaces a daily trigger whose installed hour no longer
-  // matches. After the run, so a repair failure never costs the
-  // reconciliation; guarded, because ScriptApp trigger writes can throw
-  // (quota, transient error) and the run's result is already persisted. An
-  // unhealthy REPORT is logged too -- authorization and policy failures are
-  // report fields, not throws (REQ-TRIGGER-007), and on this path nothing else
-  // would ever see them -- but a merely CONTENDED report is not a failure:
-  // nothing broke, the next path to run repairs.
+  // The AUTOMATIC trigger-repair path: runs ensureTriggers after the
+  // reconciliation and logs a throw or an unhealthy, non-contended report.
+  // A repair failure never costs the reconciliation.
+  // Technical Design section 19.3 (REQ-TRIGGER-007).
   try {
     const health = ensureTriggers(now);
     if (!health.healthy && !health.contended) {

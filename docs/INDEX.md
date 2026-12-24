@@ -32,6 +32,23 @@ The documents follow the trellis document model. Each kind has one job, and the 
 - A **design doc** works through a choice before it is decided, then freezes and is linked from the resulting ADR.
 - **Evidence** is a dated receipt and is never edited.
 
+## Single sources
+
+Each kind of fact has one home. Every other document points to it by section number, identifier, or link and does not restate it.
+
+| Fact | Stated once in | Everything else |
+|---|---|---|
+| A durable decision and the alternatives it beat | Its ADR | Cites the ADR by name |
+| A rule, an algorithm, or its rationale | The technical design section that owns it | Cites the section number |
+| A function contract: signature, parameters, return shape, what it throws | The [interface reference](technical-design/interfaces.md) | Stub docblocks carry a one-line summary and a pointer |
+| A constant's value | `src/apps-script/Constants.js`, derived in the ADR or technical-design section its comment cites | Names the constant. Where a page repeats a figure for readability, the source wins |
+| An observable obligation | Its requirement | Cites the `REQ-` identifier |
+| A worked example of an obligation | Its acceptance scenario | Cites the `AC-` identifier |
+| Which scenarios exercise which rule | The [traceability matrix](requirements/traceability.md) | Not repeated |
+| Control flow of a run | The architecture's §14.2 pseudocode | Its comments name the step and the section, without the argument |
+
+Requirements, design, scenarios, and code state the same behavior at different levels on purpose. Links cannot keep those in agreement; tests that name requirement identifiers do. The copies the technical design embeds from the sources are diffed by `tools/check_td_snippets.py`.
+
 ## Precedence
 
 When documents disagree:

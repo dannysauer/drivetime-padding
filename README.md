@@ -27,7 +27,7 @@ See [`docs/open-questions.md`](docs/open-questions.md) for the full list.
 - Real Out of Office events by default, with optional subject-pattern matching
 - Driving routes only, via a Cloud Run routing broker
 - Configurable origins, buffer, and planning window
-- 60-day forward reconciliation window with an 8-hour lookback
+- A bounded forward reconciliation window with a lookback for appointments already under way
 - Recurring events via instance reconciliation
 
 Explicitly out of scope: destination inference, multiple calendars, non-driving modes, traffic-aware rescheduling, and billing.

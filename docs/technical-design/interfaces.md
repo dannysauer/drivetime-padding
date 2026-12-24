@@ -703,8 +703,8 @@ registryEntry(code) -> { message: string, retryable: boolean, continuable: boole
 // transient-vs-permanent classification and retryability instead of
 // blanket UNEXPECTED_ERROR; null for unrecognized throws (arch 14.2)
 registryCodeOf(error) -> string | null
-// Engine post-pass on the diff: one unbounded parent lookup per pending
-// create; cancelled tombstones among the returns are passed over, and
+// Engine post-pass on the diff: one unbounded parent lookup per parent
+// with a pending create, covering both roles; cancelled tombstones among the returns are passed over, and
 // a PROVABLY concluded record is classified as the comparator would
 // classify it co-observed (15.2.7, 15.2.9): a DIFFERENT-anchor record
 // is passed over (restoring a past trip's record to a rescheduled
@@ -1062,7 +1062,7 @@ refundDiagnosticAllowance(unspentCount, now) -> void
 // trigger repair) -- never throws, and still logs the code when the
 // detail cannot be described. detail: an Error, an AppErrorRecord, or
 // a TriggerHealth report; the line carries the record's [code],
-// message, and retryability, plus a report's own state fields (which
+// message, both 18.1 flags and `details`, plus a report's own state fields (which
 // trigger was left unrepaired) -- on the daily path nothing else sees
 // them
 logWarning(code, detail) -> void
@@ -1171,7 +1171,8 @@ removeAutomation() -> ActionResponse
 // card's liveness test reads the freshest stamp against
 // REMOVAL_STALE_AFTER_MS; the retries count only LABELS a
 // staleness-derived failure as contention, never overrides a fresh
-// stamp), re-enqueues until the scan completes (capped at
+// stamp), re-enqueues while the walk is incomplete or failures remain
+// unresolved (capped at
 // MAX_REMOVAL_PASSES; contention retries bounded separately). NEVER
 // writes the settings document: the card action wrote
 // the disabled tombstone under its lock before the worker existed, so

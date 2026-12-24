@@ -92,7 +92,7 @@ Question 1 is the single hardest open item. It does not block Phases 1–3, whic
 
 | # | Question | Blocks |
 |---|---|---|
-| 1 | Real Apps Script runtime for the full observation read: 60-day forward window **plus 32-hour margins at both ends** — the Calendar query starts 40 hours in the past (8-hour planning lookback + 32-hour observe margin) and ends 32 hours past the planning horizon, per TD §7.2 | REQ-PERF-005 |
+| 1 | Real Apps Script runtime for the full **observation** read at the default window — the whole TD §7.2 observation range, margins at both ends included, never the planning lookback alone | REQ-PERF-005 |
 | 2 | Whether `MAX_ROUTE_CALLS_PER_RUN = 60` is the right ceiling | TD §23.3 |
 | 3 | Whether `ScriptApp` `atHour()` supports the per-user UTC conversion in TD §19.2 | REQ-TIME-013 |
 | 4 | Practical event count before pagination and execution budget interact badly | REQ-PERF-008 |

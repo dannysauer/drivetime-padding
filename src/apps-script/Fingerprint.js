@@ -1,11 +1,9 @@
 /**
- * Canonical serialization and SHA-256 hashing. Technical Design section 14.
- *
- * Takes the QUANTIZED route duration, never the raw broker value -- otherwise
- * every cache refresh rewrites the event.
- *
- * Changing canonicalization invalidates every stored fingerprint and forces a
- * one-time rewrite of all generated events.
+ * Canonical serialization and SHA-256 hashing.
+ * Never takes the raw broker duration: the route duration is QUANTIZED.
+ * Changing canonicalization invalidates every stored fingerprint and
+ * forces a one-time rewrite of all generated events.
+ * Technical Design section 14.
  */
 
 function fingerprintSpec(input) {
